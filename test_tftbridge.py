@@ -309,7 +309,16 @@ class SdBrowserTests(unittest.TestCase):
     def test_tft_started_print_not_announced_again(self):
         self.make_file('a.gcode')
         self.send('M23 a.gcode', 'M24')
-        self.assertNotIn('File opened', self.tick('printing'))
+        out = self.tick('printing')
+        self.assertNotIn('File opened', out)
+        self.assertNotIn('print_file', out)
+
+    def test_host_started_print_prefetches_thumbnail(self):
+        self.ps.st['filename'] = 'host print.gcode'
+        out = self.tick('printing')
+        self.assertIn('File opened: host print.gcode Size: 0\r\n', out)
+        self.assertIn('//bridge:print_file:%s\r\n'
+                      % 'host print.gcode'.encode('utf-8').hex(), out)
 
     def test_m21_m22(self):
         self.assertEqual(self.send('M21'), 'echo:SD card ok\r\nok\r\n')
