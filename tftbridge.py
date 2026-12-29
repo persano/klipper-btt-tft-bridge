@@ -36,10 +36,16 @@ import zlib
 # no equivalent for. Acked quietly instead of showing an "Unknown command"
 # error toast on the screen.
 QUIET_ACK = frozenset(
-    'M22 M33 M36 M43 M92 M98 M125 M141 M154 M200 M201 M203 M206 M208 '
+    'M22 M33 M36 M43 M92 M98 M125 M141 M150 M154 M200 M201 M203 M206 M208 '
     'M209 M211 M218 M291 M292 M300 M301 M304 M306 M355 M376 M408 M409 '
     'M501 M502 M503 M552 M564 M569 M593 M665 M666 M710 M876 M906 M913 '
     'M914 M928'.split())
+
+# Leading junk the TFT sometimes emits before a command (e.g. 0xFD bytes that
+# survive as stray punctuation after ASCII decoding).
+_NOISE_RE = re.compile(r'^[^A-Za-z0-9/;]+')
+_TOOL_RE = re.compile(r'^T\d+$')
+_EXPECT_TIMEOUT = 30.
 
 # M280 P0 S<angle> servo angles the TFT BLTouch menu uses -> BLTOUCH_DEBUG.
 BLTOUCH_ANGLES = {10: 'pin_down', 60: 'touch_mode', 90: 'pin_up',
@@ -370,8 +376,19 @@ class TftBridge:
         # Tunables.
         self.busy_interval = config.getfloat('busy_interval', 2., above=0.)
         self.machine_type = config.get('machine_type', 'Ender-3')
+        # 0 = auto-detect from [extruder], [extruder1], ...
+        self.extruder_count = config.getint('extruder_count', 0, minval=0)
+        # Push host pause/resume/cancel, layer, fan and M117 updates to the TFT.
+        self.host_actions = config.getboolean('host_actions', True)
+        self.enable_m300 = config.getboolean('enable_m300', False)
 
         self.gcode = self.printer.lookup_object('gcode')
+        # Optional M300 -> TFT buzzer. Off by default because many configs
+        # already define [gcode_macro M300].
+        if self.enable_m300:
+            self.gcode.register_command(
+                'M300', self.cmd_M300,
+                desc="Play a tone on the BTT TFT buzzer (S=Hz P=ms)")
 
         self.wifi_manager = WifiBridgeManager(self)
         self.selected_vsd_file = None
@@ -397,6 +414,8 @@ class TftBridge:
         # Host print detection: the TFT only polls M27 (progress) once it has
         # been told a print is active via a "File opened:" notification.
         self.print_state = None
+        self.last_layer = None
+        self.expect = {}
         self.printwatch_timer = self.reactor.register_timer(
             self._printwatch_event)
 
@@ -436,6 +455,8 @@ class TftBridge:
             self.gcode.register_output_handler(self._relay_klipper_output)
             self.output_hooked = True
         self.print_state = None
+        self.last_layer = None
+        self.expect = {}
         self.fan_sent = None
         self.msg_sent = ''
         self.progress_sent = None
@@ -538,7 +559,7 @@ class TftBridge:
     # ------------------------------------------------------------------ #
     def _classify(self, raw):
         try:
-            text = raw.decode('ascii', 'ignore').strip()
+            text = _NOISE_RE.sub('', raw.decode('ascii', 'ignore').strip())
         except Exception:
             return
         # Strip optional Marlin line number (N123 ...) and checksum (*42).
@@ -618,7 +639,12 @@ class TftBridge:
             return
 
         # --- quietly acked: Klipper has no equivalent / no-op ---
-        if cmd in QUIET_ACK:
+        if (cmd in QUIET_ACK and not self._has_handler(cmd)
+                and not (cmd == 'M300' and self.enable_m300)):
+            self._send('ok\r\n')
+            return
+        # Tool select: the TFT sends T0 before Extrude and similar menus.
+        if _TOOL_RE.match(cmd) and not self._has_handler(cmd):
             self._send('ok\r\n')
             return
 
@@ -663,12 +689,18 @@ class TftBridge:
                 return 'SET_GCODE_OFFSET Z=0'
             return 'SET_GCODE_OFFSET Z=%.3f MOVE=0' % z
         if cmd == 'M24':
+            state = self._print_info()[0]
+            if state == 'paused':
+                self._expect('printing')
+                return 'RESUME'
             if self.selected_vsd_file:
                 f = self.selected_vsd_file
                 self.selected_vsd_file = None
+                self._expect('printing')
                 return 'SDCARD_PRINT_FILE FILENAME="%s"' % f
-            return 'RESUME'
+            return 'M24'
         if cmd == 'M25':
+            self._expect('paused')
             return 'PAUSE'
         if cmd == 'M33':
             parts = text.split(None, 1)
@@ -752,6 +784,18 @@ class TftBridge:
         if cmd == 'FIRMWARE_RESTART':
             return 'FIRMWARE_RESTART'
         return None
+
+    def _has_handler(self, cmd):
+        # A user [gcode_macro] with this name takes precedence over the
+        # built-in no-op.
+        return cmd in getattr(self.gcode, 'ready_gcode_handlers', {})
+
+    def _expect(self, state):
+        self.expect[state] = self.reactor.monotonic() + _EXPECT_TIMEOUT
+
+    def _was_expected(self, state, eventtime):
+        deadline = self.expect.pop(state, None)
+        return deadline is not None and eventtime <= deadline
 
     def _handle_m985_macros(self):
         macros = []
@@ -1009,10 +1053,39 @@ class TftBridge:
         except Exception:
             return (0., 0.)
 
+    def _extruder_names(self):
+        # Klipper names extruders "extruder", "extruder1", "extruder2", ...
+        if getattr(self, 'extruder_count', 0) > 0:
+            count = self.extruder_count
+        else:
+            count = 1
+            while self.printer.lookup_object('extruder%d' % count,
+                                             None) is not None:
+                count += 1
+        return ['extruder'] + ['extruder%d' % i for i in range(1, count)]
+
+    def _active_extruder(self):
+        th = self.printer.lookup_object('toolhead', None)
+        try:
+            return th.get_status(self.reactor.monotonic())['extruder']
+        except Exception:
+            return 'extruder'
+
     def _temp_report(self, with_ok):
-        t, tt = self._heater('extruder')
+        names = self._extruder_names()
         b, bt = self._heater('heater_bed')
-        body = 'T:%.1f /%.1f B:%.1f /%.1f T0:%.1f /%.1f @:0 B@:0' % (t, tt, b, bt, t, tt)
+        if len(names) == 1:
+            t, tt = self._heater('extruder')
+            body = 'T:%.1f /%.1f B:%.1f /%.1f T0:%.1f /%.1f @:0 B@:0' % (
+                t, tt, b, bt, t, tt)
+        else:
+            t, tt = self._heater(self._active_extruder())
+            parts = ['T:%.1f /%.1f' % (t, tt),
+                     'B:%.1f /%.1f' % (b, bt)]
+            for i, name in enumerate(names):
+                parts.append('T%d:%.1f /%.1f' % ((i,) + self._heater(name)))
+            parts.append('@:0 B@:0')
+            body = ' '.join(parts)
         return ('ok %s\r\n' % body) if with_ok else ('%s\r\n' % body)
 
     def _position_report(self):
@@ -1049,13 +1122,17 @@ class TftBridge:
 
     def _print_info(self):
         now = self.reactor.monotonic()
-        state, filename = 'standby', ''
+        state, filename, layer = 'standby', '', None
         ps = self.printer.lookup_object('print_stats', None)
         if ps is not None:
             try:
                 st = ps.get_status(now)
                 state = st.get('state', 'standby')
                 filename = st.get('filename', '') or ''
+                info = st.get('info') or {}
+                if info.get('current_layer') is not None:
+                    layer = (int(info['current_layer']),
+                             int(info.get('total_layer') or 0))
             except Exception:
                 pass
         pos = size = 0
@@ -1067,10 +1144,10 @@ class TftBridge:
                 size = int(vst.get('file_size', 0) or 0)
             except Exception:
                 pass
-        return state, filename, pos, size
+        return state, filename, pos, size, layer
 
     def _sd_report(self):
-        state, filename, pos, size = self._print_info()
+        state, filename, pos, size, layer = self._print_info()
         if state in ('printing', 'paused') and size > 0:
             return 'SD printing byte %d/%d\r\nok\r\n' % (pos, size)
         if state == 'complete':
@@ -1083,25 +1160,43 @@ class TftBridge:
         # (progress) after it is told a print is active via "File opened:".
         if self.tft is None:
             return self.reactor.NEVER
-        self._report_fan_and_message()
-        state, filename, pos, size = self._print_info()
-        self._report_progress(state, pos, size)
+        state, filename, pos, size, layer = self._print_info()
+        if self.host_actions:
+            self._report_fan_and_message()
+            self._report_progress(state, pos, size)
         if state != self.print_state:
             prev = self.print_state
             self.print_state = state
-            if state == 'printing' and prev not in ('printing', 'paused'):
-                name = filename if filename else 'print.gcode'
-                self._send('File opened: %s Size: %d\r\n' % (name, size))
-                logging.info("TFTBridge: print start -> File opened: %s "
-                             "Size: %d", name, size)
-            elif state in ('complete', 'cancelled', 'standby') and prev in ('printing', 'paused'):
+            own = self._was_expected(state, eventtime)
+            if state == 'printing' and prev == 'paused':
+                if not own and self.host_actions:
+                    self._send('//action:resume\r\n')
+                    logging.info("TFTBridge: host resume -> //action:resume")
+            elif state == 'printing' and prev != 'printing':
+                self.last_layer = None
+                if not own:
+                    name = filename if filename else 'print.gcode'
+                    self._send('File opened: %s Size: %d\r\n' % (name, size))
+                    logging.info("TFTBridge: print start -> File opened: %s "
+                                 "Size: %d", name, size)
+            elif state == 'paused' and prev == 'printing':
+                if not own and self.host_actions:
+                    self._send('//action:pause\r\n')
+                    logging.info("TFTBridge: host pause -> //action:pause")
+            elif (state in ('complete', 'cancelled', 'standby', 'error')
+                  and prev in ('printing', 'paused')):
                 self.selected_vsd_file = None
+                self.last_layer = None
                 if state == 'complete':
                     self._send('Done printing file\r\n')
                     logging.info("TFTBridge: print complete -> Done printing file")
                 else:
                     self._send('//action:cancel\r\nNot SD printing\r\n')
                     logging.info("TFTBridge: print %s -> //action:cancel Not SD printing", state)
+        if (state in ('printing', 'paused') and layer is not None
+                and layer != self.last_layer and self.host_actions):
+            self.last_layer = layer
+            self._send('//action:notification Layer Left %d/%d\r\n' % layer)
         return eventtime + 1.
 
     def _report_fan_and_message(self):
@@ -1156,8 +1251,9 @@ class TftBridge:
         caps = [
             'FIRMWARE_NAME:Klipper (via TFT bridge) '
             'SOURCE_CODE_URL:github.com/bigtreetech/BIGTREETECH-TouchScreenFirmware '
-            'PROTOCOL_VERSION:1.0 MACHINE_TYPE:%s EXTRUDER_COUNT:1 '
-            'UUID:00000000-0000-0000-0000-000000000000' % self.machine_type,
+            'PROTOCOL_VERSION:1.0 MACHINE_TYPE:%s EXTRUDER_COUNT:%d '
+            'UUID:00000000-0000-0000-0000-000000000000'
+            % (self.machine_type, len(self._extruder_names())),
             'Cap:EEPROM:1',
             'Cap:AUTOREPORT_TEMP:1',
             'Cap:AUTOREPORT_SD_STATUS:0',
@@ -1175,6 +1271,14 @@ class TftBridge:
             'ok',
         ]
         return '\r\n'.join(caps) + '\r\n'
+
+    # ------------------------------------------------------------------ #
+    # Klipper commands
+    # ------------------------------------------------------------------ #
+    def cmd_M300(self, gcmd):
+        hz = gcmd.get_int('S', 260, minval=0)
+        ms = gcmd.get_int('P', 1000, minval=0)
+        self._send('M300 S%d P%d\r\n' % (hz, ms))
 
     # ------------------------------------------------------------------ #
     # Helpers

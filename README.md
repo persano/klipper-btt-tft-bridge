@@ -99,6 +99,9 @@ tft_baud: 115200
 # optional:
 # busy_interval: 2.0      # Seconds between keepalive echoes
 # machine_type: GeniusPro # Machine name reported in M115
+# extruder_count: 0       # 0 = auto-detect [extruder], [extruder1], ...
+# host_actions: True      # push pause/resume/cancel, layer, fan, M117 to TFT
+# enable_m300: False      # register M300 -> TFT buzzer
 
 [virtual_sdcard]
 path: ~/printer_data/gcodes
@@ -139,6 +142,14 @@ origin: https://github.com/persano/klipper-btt-tft-bridge.git
 primary_branch: main
 managed_services: klipper
 ```
+
+---
+
+## Troubleshooting
+
+- **TFT stays in listening mode after applying `config.ini`** - in the TFT's *Settings* menu toggle **Serial Always ON** (the Listen Mode icon) to ON. Two-way communication starts immediately. Thanks [@malawicarsten](https://github.com/malawicarsten), issue [#4](https://github.com/oterek/klipper-btt-tft-bridge/issues/4).
+- **TFT rejects `command_checksum` or nothing arrives from the TFT** - the TFT firmware is older than the `config.ini` used. Flash a current BTT release and use the `config.ini` from that release, issue [#3](https://github.com/oterek/klipper-btt-tft-bridge/issues/3).
+- **After a Klipper restart or TFT power cycle** - power cycle the TFT once more if it does not reconnect, so it repeats its `M115` handshake.
 
 ---
 

@@ -39,6 +39,10 @@ print('ok progress')
 # Marlin -> Klipper translations of commands the TFT menus emit
 t = tftbridge.TftBridge.__new__(tftbridge.TftBridge)
 t.selected_vsd_file = None
+t.reactor = types.SimpleNamespace(monotonic=lambda: 0.)
+t.expect = {}
+t.printer = types.SimpleNamespace(
+    lookup_object=lambda n, d=None: {'print_stats': Obj({'state': 'standby'})}.get(n, d))
 for line, want in [
         ('M290 Z0.05', 'SET_GCODE_OFFSET Z_ADJUST=0.050 MOVE=1'),
         ('M280 P0 S10', 'BLTOUCH_DEBUG COMMAND=pin_down'),
@@ -55,10 +59,15 @@ for line, want in [
         ('M500', 'SAVE_CONFIG'),
         ('RESTART', 'RESTART'),
         ('FIRMWARE_RESTART', 'FIRMWARE_RESTART'),
-        ('M24', 'RESUME'),
+        ('M24', 'M24'),
         ('M104 S200', None)]:
     got = t._translate(line.split()[0], line)
     assert got == want, (line, got)
+t.printer = types.SimpleNamespace(
+    lookup_object=lambda n, d=None: {'print_stats': Obj({'state': 'paused'})}.get(n, d))
+assert t._translate('M24', 'M24') == 'RESUME'
+t.printer = types.SimpleNamespace(
+    lookup_object=lambda n, d=None: {'print_stats': Obj({'state': 'standby'})}.get(n, d))
 t.selected_vsd_file = 'test.gcode'
 assert t._translate('M24', 'M24') == 'SDCARD_PRINT_FILE FILENAME="test.gcode"'
 assert 'M203' in tftbridge.QUIET_ACK
