@@ -51,6 +51,14 @@ _EXPECT_TIMEOUT = 30.
 BLTOUCH_ANGLES = {10: 'pin_down', 60: 'touch_mode', 90: 'pin_up',
                   120: 'reset', 130: 'self_test'}
 
+# Same extension rule as klippy/extras/virtual_sdcard.py.
+_GCODE_EXTS = ('gcode', 'g', 'gco')
+# The TFT collects the M20 reply in a 5000-byte buffer; leave headroom for the
+# closing lines.
+_M20_MAX_BYTES = 4200
+# Characters that cannot survive the round trip from the TFT.
+_BAD_NAME_CHARS = frozenset('*;"\r\n')
+
 
 class WifiBridgeManager:
     """Non-blocking Wi-Fi manager for M980-M982 RPC using nmcli in background threads."""
@@ -399,6 +407,9 @@ class TftBridge:
         self.cmd_queue = []
         self.processing = False
         self.output_hooked = False
+        # True while a TFT-started SDCARD_PRINT_FILE runs: its "File opened:"
+        # echo must not reach the TFT.
+        self.mute_sd_open = False
         self.vsd_alias_to_real = {}
         self.vsd_real_to_alias = {}
 
@@ -518,6 +529,9 @@ class TftBridge:
             s = line.strip()
             if not s or s == 'ok' or s.startswith('ok '):
                 continue
+            if self.mute_sd_open and (s.startswith('File opened:')
+                                      or s == 'File selected'):
+                continue
             self._send(s + '\r\n')
 
     def _tft_readable(self, eventtime):
@@ -600,7 +614,7 @@ class TftBridge:
         if cmd in ('M220', 'M221'):
             if self._param(text, 'S') is not None:
                 # Setting -> Klipper supports M220/M221 natively; forward it.
-                self.cmd_queue.append(text)
+                self.cmd_queue.append((text, None))
             else:
                 # Query -> report current value (a bare M220/M221 forwarded to
                 # Klipper would reset the factor to 100%).
@@ -632,7 +646,10 @@ class TftBridge:
             self._handle_m20_files()
             return
         if cmd == 'M21':
-            self._send('SD card ok\r\nok\r\n')
+            if self.printer.lookup_object('virtual_sdcard', None) is not None:
+                self._send('echo:SD card ok\r\nok\r\n')
+            else:
+                self._send('echo:No SD card\r\nok\r\n')
             return
         if cmd == 'M23':
             self._handle_m23_open(text)
@@ -654,11 +671,15 @@ class TftBridge:
             self._send('ok\r\n')  # recognised, nothing to do in Klipper
             return
         if translated is not None:
-            self.cmd_queue.append(translated)
+            tag = ('tft_sd_start'
+                   if cmd == 'M24'
+                   and translated.startswith('SDCARD_PRINT_FILE')
+                   else None)
+            self.cmd_queue.append((translated, tag))
             return
 
         # --- everything else: forward verbatim ---
-        self.cmd_queue.append(text)
+        self.cmd_queue.append((text, None))
 
     def _handle_cancel(self):
         self.selected_vsd_file = None
@@ -931,62 +952,98 @@ class TftBridge:
             self.send_line("//bridge:thumb_done")
         self.send_line("ok")
 
-    def _handle_m20_files(self):
+    def _gcode_files(self):
         vsd = self.printer.lookup_object('virtual_sdcard', None)
+        top = getattr(vsd, 'sdcard_dirname', None) if vsd is not None else None
+        if not top or not os.path.isdir(top):
+            return []
+        found = []
+        for root, dirs, names in os.walk(top, followlinks=True):
+            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            for name in names:
+                if (name.startswith('.')
+                        or name[name.rfind('.') + 1:] not in _GCODE_EXTS):
+                    continue
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, top).replace('\\', '/')
+                if (not rel.isascii()
+                        or any(c in _BAD_NAME_CHARS for c in rel)):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                found.append((st.st_mtime, rel, st.st_size))
+        found.sort(key=lambda f: f[0], reverse=True)
+        return [(rel, size) for _, rel, size in found]
+
+    def _handle_m20_files(self):
         self.send_line("Begin file list")
         self.vsd_alias_to_real.clear()
         self.vsd_real_to_alias.clear()
-        if vsd is not None and hasattr(vsd, 'sdcard_dirname'):
-            gcode_dir = vsd.sdcard_dirname
-            if os.path.isdir(gcode_dir):
-                idx = 1
-                for root, dirs, files in os.walk(gcode_dir):
-                    for file in sorted(files):
-                        if file.lower().endswith(('.gcode', '.gco', '.g')):
-                            full_p = os.path.join(root, file)
-                            rel_p = os.path.relpath(full_p, gcode_dir).replace('\\', '/')
-                            try:
-                                fsize = os.path.getsize(full_p)
-                            except Exception:
-                                fsize = 0
+        total = len('Begin file list\r\nEnd file list\r\nok\r\n')
+        for idx, (rel_p, fsize) in enumerate(self._gcode_files(), 1):
+            file = os.path.basename(rel_p)
+            base_no_ext, ext = os.path.splitext(file)
+            if ' ' in file or len(base_no_ext) > 8 or len(ext) > 4:
+                clean_name = re.sub(r'[^A-Za-z0-9]', '', base_no_ext).upper()[:4]
+                if not clean_name:
+                    clean_name = "MKS"
+                alias = f"{clean_name}{idx:04d}.GCO"
+            else:
+                alias = file.upper()
 
-                            base_no_ext, ext = os.path.splitext(file)
-                            if ' ' in file or len(base_no_ext) > 8 or len(ext) > 4:
-                                clean_name = re.sub(r'[^A-Za-z0-9]', '', base_no_ext).upper()[:4]
-                                if not clean_name:
-                                    clean_name = "MKS"
-                                alias = f"{clean_name}{idx:04d}.GCO"
-                            else:
-                                alias = file.upper()
-
-                            sub_dir = os.path.dirname(rel_p)
-                            alias_rel = f"{sub_dir}/{alias}" if sub_dir else alias
-
-                            self.vsd_alias_to_real[alias.lower()] = rel_p
-                            self.vsd_alias_to_real[alias_rel.lower()] = rel_p
-                            self.vsd_alias_to_real[rel_p.lower()] = rel_p
-                            self.vsd_real_to_alias[rel_p.lower()] = alias_rel
-
-                            self.send_line(f"{alias_rel} {fsize} /{rel_p}")
-                            idx += 1
+            sub_dir = os.path.dirname(rel_p)
+            alias_rel = f"{sub_dir}/{alias}" if sub_dir else alias
+            line = f"{alias_rel} {fsize} /{rel_p}\r\n"
+            if total + len(line) > _M20_MAX_BYTES:
+                break
+            self.vsd_alias_to_real[alias.lower()] = rel_p
+            self.vsd_alias_to_real[alias_rel.lower()] = rel_p
+            self.vsd_alias_to_real[rel_p.lower()] = rel_p
+            self.vsd_real_to_alias[rel_p.lower()] = alias_rel
+            self.send_line(line[:-2])
+            total += len(line)
         self.send_line("End file list")
         self.send_line("ok")
 
+    def _resolve_sd_file(self, raw_name):
+        key = raw_name.lower()
+        rel = self.vsd_alias_to_real.get(key)
+        if rel is not None:
+            return rel
+        for path, _ in self._gcode_files():
+            if key in (path.lower(), path.replace(' ', '_').lower()):
+                return path
+        return None
+
     def _handle_m23_open(self, text):
         parts = text.split(None, 1)
-        raw_name = parts[1].strip().strip('"').lstrip('/') if len(parts) > 1 else ''
-        filename = self.vsd_alias_to_real.get(raw_name.lower(), raw_name)
-        self.selected_vsd_file = filename
-        fsize = 0
+        raw_name = (parts[1].strip().strip('"').lstrip('/\\')
+                    if len(parts) > 1 else '')
+        raw_name = raw_name.replace('\\', '/')
         vsd = self.printer.lookup_object('virtual_sdcard', None)
-        if vsd is not None and hasattr(vsd, 'sdcard_dirname') and filename:
-            filepath = os.path.join(vsd.sdcard_dirname, filename)
-            if os.path.isfile(filepath):
-                try:
-                    fsize = os.path.getsize(filepath)
-                except Exception:
-                    fsize = 0
-        self.send_line(f"File opened: {filename} Size: {fsize}")
+        dirname = (getattr(vsd, 'sdcard_dirname', None)
+                   if vsd is not None else None)
+        rel = (self._resolve_sd_file(raw_name)
+               if dirname and raw_name else None)
+        if rel is None or self._print_info()[0] in ('printing', 'paused'):
+            self.selected_vsd_file = None
+            self.send_line(f"open failed, File: {raw_name}.")
+            self.send_line("ok")
+            return
+        filepath = os.path.join(dirname, rel)
+        try:
+            if not os.path.isfile(filepath):
+                raise OSError
+            fsize = os.path.getsize(filepath)
+        except OSError:
+            self.selected_vsd_file = None
+            self.send_line(f"open failed, File: {raw_name}.")
+            self.send_line("ok")
+            return
+        self.selected_vsd_file = rel
+        self.send_line(f"File opened: {rel} Size: {fsize}")
         self.send_line("File selected")
         self.send_line("ok")
 
@@ -999,17 +1056,23 @@ class TftBridge:
         self.processing = True
         try:
             while self.cmd_queue:
-                cmd = self.cmd_queue.pop(0)
+                cmd, tag = self.cmd_queue.pop(0)
+                if not cmd:
+                    self._send('ok\r\n')
+                    continue
                 # Keep the TFT ACK timer alive while the command runs.
                 self.reactor.update_timer(
                     self.busy_timer,
                     self.reactor.monotonic() + self.busy_interval)
+                self.mute_sd_open = (tag == 'tft_sd_start')
                 try:
                     self.gcode.run_script(cmd)
                 except Exception as e:
                     info = str(e).replace('\n', ' ').replace('\r', ' ')
                     logging.warning("TFTBridge: cmd %r failed: %s", cmd, info)
                     self._send('echo:%s\r\n' % info)
+                finally:
+                    self.mute_sd_open = False
                 self.reactor.update_timer(self.busy_timer, self.reactor.NEVER)
                 self._send('ok\r\n')
         finally:
